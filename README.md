@@ -5,7 +5,9 @@
     <br>
 </h1>
 
-The Pinecone Text Client is a Python package that provides text utilities designed for seamless integration with Pinecone's [sparse-dense](https://docs.pinecone.io/docs/hybrid-search) (hybrid) semantic search.
+The Pinecone Text Client is a Python package that provides text utilities designed for seamless integration with Pinecone's [sparse-dense](https://docs.pinecone.io/guides/search/hybrid-search) (hybrid) semantic search.
+
+> **New projects:** Pinecone can now create sparse vectors for you. Use the hosted [`pinecone-sparse-english-v0`](https://docs.pinecone.io/models/pinecone-sparse-english-v0) model with [hybrid search](https://docs.pinecone.io/guides/search/hybrid-search), or [full-text search](https://docs.pinecone.io/guides/search/full-text-search) for keyword (BM25) ranking, instead of encoding on the client with this package.
 
 > **_⚠️ Warning_**
 >
@@ -81,6 +83,8 @@ The default parameters were fitted on the [MS MARCO](https://microsoft.github.io
 from pinecone_text.sparse import BM25Encoder
 bm25 = BM25Encoder.default()
 ```
+
+`default()` downloads a 65 MB parameter file. Create the encoder once per process and reuse it, rather than once per request or task.
 
 #### BM25 Parameters
 The `BM25Encoder` class offers configurable parameters to customize the encoding:
