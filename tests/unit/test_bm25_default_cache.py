@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 import requests
@@ -152,3 +153,26 @@ class TestBM25DefaultCache:
             BM25Encoder.default()
 
         assert os.listdir(tmp_path / "cache") == []
+
+    def test_unresolvable_home_falls_back_to_temp_dir_cache(
+        self, downloads, monkeypatch, tmp_path
+    ):
+        def no_home():
+            raise RuntimeError("Could not determine home directory.")
+
+        monkeypatch.delenv("PINECONE_TEXT_CACHE_DIR")
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setattr(Path, "home", no_home)
+
+        bm25 = BM25Encoder.default()
+
+        assert bm25.get_params()["n_docs"] == 3
+        assert (tmp_path / "tmp" / "pinecone_text" / FILE_NAME).exists()
+
+    def test_temp_file_cleanup_failure_is_ignored(self, downloads, monkeypatch):
+        def failing_remove(path):
+            raise PermissionError("cannot remove")
+
+        monkeypatch.setattr(bm25_encoder.os, "remove", failing_remove)
+
+        assert BM25Encoder.default().get_params()["n_docs"] == 3

@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import mmh3
@@ -35,7 +36,8 @@ def _cache_dirs() -> List[Path]:
     elif os.environ.get("XDG_CACHE_HOME"):
         dirs.append(Path(os.environ["XDG_CACHE_HOME"], "pinecone_text"))
     else:
-        dirs.append(Path.home() / ".cache" / "pinecone_text")
+        with contextlib.suppress(RuntimeError, KeyError):
+            dirs.append(Path.home() / ".cache" / "pinecone_text")
     # Read-only environments such as AWS Lambda only allow writes to the temp dir
     dirs.append(Path(tempfile.gettempdir(), "pinecone_text"))
     return dirs
@@ -113,7 +115,7 @@ def _load_default_params() -> Dict[str, Any]:
         except _CacheWriteError:
             continue
         finally:
-            if os.path.exists(tmp_name):
+            with contextlib.suppress(OSError):
                 os.remove(tmp_name)
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
