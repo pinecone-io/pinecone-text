@@ -81,6 +81,8 @@ The default parameters were fitted on the [MS MARCO](https://microsoft.github.io
 from pinecone_text.sparse import BM25Encoder
 bm25 = BM25Encoder.default()
 ```
+The parameters file (about 65 MB) is downloaded once and cached in `$PINECONE_TEXT_CACHE_DIR`, otherwise `$XDG_CACHE_HOME/pinecone_text`, otherwise `~/.cache/pinecone_text`.
+If no cache location is writable, the file is downloaded on every call instead.
 
 #### BM25 Parameters
 The `BM25Encoder` class offers configurable parameters to customize the encoding:
