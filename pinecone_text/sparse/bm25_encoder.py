@@ -4,10 +4,11 @@ import mmh3
 import numpy as np
 import os
 import tempfile
+import warnings
 import requests
 from pathlib import Path
 from tqdm.auto import tqdm
-from typing import List, Optional, Dict, Union, Tuple
+from typing import Any, List, Optional, Dict, Union, Tuple
 from collections import Counter
 
 from pinecone_text.sparse import SparseVector
@@ -58,8 +59,8 @@ def _is_valid_default_params(path: Path) -> bool:
         return False
 
 
-def _download_default_params(dest: Path) -> None:
-    """Download the default params to `dest`, raising ValueError on a checksum mismatch"""
+def _download_default_params(dest: Path) -> bool:
+    """Download the default params to `dest`; returns whether the checksum matched"""
     sha256 = hashlib.sha256()
     response = requests.get(_DEFAULT_PARAMS_URL, stream=True)
     response.raise_for_status()
@@ -75,24 +76,26 @@ def _download_default_params(dest: Path) -> None:
                 f.write(chunk)
             except OSError as e:
                 raise _CacheWriteError(str(e)) from e
-    if sha256.hexdigest() != _DEFAULT_PARAMS_SHA256:
-        raise ValueError(
-            "The downloaded default BM25 params do not match the expected checksum "
-            f"(expected sha256 {_DEFAULT_PARAMS_SHA256}, got {sha256.hexdigest()}). "
-            f"Please retry, or report an issue if this persists. Source: {_DEFAULT_PARAMS_URL}"
-        )
+    if sha256.hexdigest() == _DEFAULT_PARAMS_SHA256:
+        return True
+    warnings.warn(
+        "The downloaded default BM25 params do not match the expected checksum "
+        f"(expected sha256 {_DEFAULT_PARAMS_SHA256}, got {sha256.hexdigest()}); "
+        f"using them without caching. Source: {_DEFAULT_PARAMS_URL}"
+    )
+    return False
 
 
-def _cached_default_params() -> Optional[Path]:
-    """Return a verified cached copy of the default params, downloading it if needed.
+def _load_default_params() -> Dict[str, Any]:
+    """Return the default params, using and populating the on-disk cache when possible.
 
-    Returns None if no cache directory is writable.
+    A download that fails the checksum is used but never cached.
     """
     file_name = _DEFAULT_PARAMS_URL.rsplit("/", 1)[-1]
     for cache_dir in _cache_dirs():
         path = cache_dir / file_name
         if _is_valid_default_params(path):
-            return path
+            return _read_params(path)
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
@@ -100,18 +103,27 @@ def _cached_default_params() -> Optional[Path]:
         except OSError:
             continue
         try:
-            _download_default_params(Path(tmp_name))
+            if not _download_default_params(Path(tmp_name)):
+                return _read_params(Path(tmp_name))
             try:
                 os.replace(tmp_name, path)
             except OSError as e:
                 raise _CacheWriteError(str(e)) from e
-            return path
+            return _read_params(path)
         except _CacheWriteError:
             continue
         finally:
             if os.path.exists(tmp_name):
                 os.remove(tmp_name)
-    return None
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
+        _download_default_params(tmp_path)
+        return _read_params(tmp_path)
+
+
+def _read_params(path: Path) -> Dict[str, Any]:
+    with open(path, "r") as f:
+        return json.load(f)  # type: ignore
 
 
 class BM25Encoder(BaseSparseEncoder):
@@ -361,16 +373,7 @@ class BM25Encoder(BaseSparseEncoder):
         else `~/.cache/pinecone_text`. If none is writable, the file is downloaded
         to a temporary directory and discarded after loading.
         """
-        bm25 = BM25Encoder()
-        cached_path = _cached_default_params()
-        if cached_path is not None:
-            bm25.load(str(cached_path))
-            return bm25
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
-            _download_default_params(tmp_path)
-            bm25.load(str(tmp_path))
-        return bm25
+        return BM25Encoder().set_params(**_load_default_params())
 
     @staticmethod
     def _hash_text(token: str) -> int:

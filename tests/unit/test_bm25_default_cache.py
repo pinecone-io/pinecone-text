@@ -131,15 +131,15 @@ class TestBM25DefaultCache:
         assert second.get_params()["n_docs"] == 3
         assert len(downloads) == 2
 
-    def test_hash_mismatch_raises_and_does_not_cache(
+    def test_hash_mismatch_warns_loads_and_does_not_cache(
         self, downloads, monkeypatch, tmp_path
     ):
         monkeypatch.setattr(bm25_encoder, "_DEFAULT_PARAMS_SHA256", "0" * 64)
 
-        with pytest.raises(ValueError, match="checksum"):
-            BM25Encoder.default()
+        with pytest.warns(UserWarning, match="checksum"):
+            bm25 = BM25Encoder.default()
 
-        assert not (tmp_path / "cache" / FILE_NAME).exists()
+        assert bm25.get_params()["n_docs"] == 3
         assert os.listdir(tmp_path / "cache") == []
 
     def test_download_error_propagates(self, downloads, monkeypatch, tmp_path):
