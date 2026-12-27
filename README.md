@@ -77,6 +77,7 @@ bm25.load("bm25_params.json")
 #### Load Default Parameters
 If you want to use the default parameters for `BM25Encoder`, you can call the `default` method.
 The default parameters were fitted on the [MS MARCO](https://microsoft.github.io/msmarco/)  passage ranking dataset.
+`default()` needs pinecone-text 0.10 or newer. On 0.9 and older it will stop working, see [#113](https://github.com/pinecone-io/pinecone-text/issues/113).
 ```python
 from pinecone_text.sparse import BM25Encoder
 bm25 = BM25Encoder.default()
