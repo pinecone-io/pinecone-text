@@ -1,6 +1,8 @@
 import hashlib
+import errno
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,7 @@ PARAMS = {
 }
 PAYLOAD = json.dumps(PARAMS).encode()
 FILE_NAME = "msmarco_bm25_params_v4_0_0.json"
+TEMP_CACHE = bm25_encoder._temp_cache_dir().name
 
 
 class FakeResponse:
@@ -114,7 +117,7 @@ class TestBM25DefaultCache:
         bm25 = BM25Encoder.default()
 
         assert bm25.get_params()["n_docs"] == 3
-        assert (tmp_path / "tmp" / "pinecone_text" / FILE_NAME).exists()
+        assert (tmp_path / "tmp" / TEMP_CACHE / FILE_NAME).exists()
 
     def test_no_writable_location_still_works(self, downloads, monkeypatch, tmp_path):
         blocker = tmp_path / "not_a_dir"
@@ -167,7 +170,7 @@ class TestBM25DefaultCache:
         bm25 = BM25Encoder.default()
 
         assert bm25.get_params()["n_docs"] == 3
-        assert (tmp_path / "tmp" / "pinecone_text" / FILE_NAME).exists()
+        assert (tmp_path / "tmp" / TEMP_CACHE / FILE_NAME).exists()
 
     def test_temp_file_cleanup_failure_is_ignored(self, downloads, monkeypatch):
         def failing_remove(path):
@@ -176,3 +179,59 @@ class TestBM25DefaultCache:
         monkeypatch.setattr(bm25_encoder.os, "remove", failing_remove)
 
         assert BM25Encoder.default().get_params()["n_docs"] == 3
+
+    def test_disk_full_on_close_falls_back(self, downloads, monkeypatch, tmp_path):
+        real_fdopen = os.fdopen
+
+        class FullDiskFile:
+            def __init__(self, f):
+                self.f = f
+
+            def write(self, data):
+                return self.f.write(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def fdopen(fd, mode="r", *args, **kwargs):
+            f = real_fdopen(fd, mode, *args, **kwargs)
+            return FullDiskFile(f) if mode == "wb" else f
+
+        monkeypatch.setattr(bm25_encoder.os, "fdopen", fdopen)
+
+        bm25 = BM25Encoder.default()
+
+        assert bm25.get_params()["n_docs"] == 3
+        assert os.listdir(tmp_path / "cache") == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_shared_temp_cache_dir_is_not_used(self, downloads, monkeypatch, tmp_path):
+        monkeypatch.setenv("PINECONE_TEXT_CACHE_DIR", str(tmp_path / "missing" / "x"))
+        (tmp_path / "missing").write_text("")
+        shared = tmp_path / "tmp" / TEMP_CACHE
+        shared.mkdir()
+        shared.chmod(0o777)
+
+        bm25 = BM25Encoder.default()
+
+        assert bm25.get_params()["n_docs"] == 3
+        assert os.listdir(shared) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_symlinked_temp_cache_dir_is_not_used(
+        self, downloads, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("PINECONE_TEXT_CACHE_DIR", str(tmp_path / "missing" / "x"))
+        (tmp_path / "missing").write_text("")
+        target = tmp_path / "elsewhere"
+        target.mkdir(mode=0o700)
+        (tmp_path / "tmp" / TEMP_CACHE).symlink_to(target)
+
+        bm25 = BM25Encoder.default()
+
+        assert bm25.get_params()["n_docs"] == 3
+        assert os.listdir(target) == []
