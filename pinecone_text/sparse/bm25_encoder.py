@@ -4,12 +4,13 @@ import json
 import mmh3
 import numpy as np
 import os
+import stat
 import tempfile
 import warnings
 import requests
 from pathlib import Path
 from tqdm.auto import tqdm
-from typing import Any, List, Optional, Dict, Union, Tuple
+from typing import Any, BinaryIO, List, Optional, Dict, Union, Tuple
 from collections import Counter
 
 from pinecone_text.sparse import SparseVector
@@ -24,8 +25,9 @@ _DEFAULT_PARAMS_SIZE = 65_406_227
 _CACHE_DIR_ENV_VAR = "PINECONE_TEXT_CACHE_DIR"
 
 
-class _CacheWriteError(OSError):
-    """Raised when the downloaded params can't be written to disk"""
+def _temp_cache_dir() -> Path:
+    name = f"pinecone_text-{os.getuid()}" if hasattr(os, "getuid") else "pinecone_text"
+    return Path(tempfile.gettempdir(), name)
 
 
 def _cache_dirs() -> List[Path]:
@@ -39,8 +41,18 @@ def _cache_dirs() -> List[Path]:
         with contextlib.suppress(RuntimeError, KeyError):
             dirs.append(Path.home() / ".cache" / "pinecone_text")
     # Read-only environments such as AWS Lambda only allow writes to the temp dir
-    dirs.append(Path(tempfile.gettempdir(), "pinecone_text"))
+    dirs.append(_temp_cache_dir())
     return dirs
+
+
+def _is_private_dir(path: Path) -> bool:
+    """Whether `path` is a real directory that only the current user can write to"""
+    if not hasattr(os, "getuid"):
+        return True
+    st = path.lstat()
+    return (
+        stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+    )
 
 
 def _file_sha256(path: Path) -> str:
@@ -61,23 +73,15 @@ def _is_valid_default_params(path: Path) -> bool:
         return False
 
 
-def _download_default_params(dest: Path) -> bool:
-    """Download the default params to `dest`; returns whether the checksum matched"""
+def _download_default_params(f: BinaryIO) -> bool:
+    """Download the default params into `f`; returns whether the checksum matched"""
     sha256 = hashlib.sha256()
     response = requests.get(_DEFAULT_PARAMS_URL, stream=True)
     response.raise_for_status()
-    try:
-        f = open(dest, "wb")
-    except OSError as e:
-        raise _CacheWriteError(str(e)) from e
-    with f:
-        # iter_content yields the decoded body, so the hash covers the JSON itself
-        for chunk in response.iter_content(chunk_size=8192):
-            sha256.update(chunk)
-            try:
-                f.write(chunk)
-            except OSError as e:
-                raise _CacheWriteError(str(e)) from e
+    # iter_content yields the decoded body, so the hash covers the JSON itself
+    for chunk in response.iter_content(chunk_size=8192):
+        sha256.update(chunk)
+        f.write(chunk)
     if sha256.hexdigest() == _DEFAULT_PARAMS_SHA256:
         return True
     warnings.warn(
@@ -94,32 +98,39 @@ def _load_default_params() -> Dict[str, Any]:
     A download that fails the checksum is used but never cached.
     """
     file_name = _DEFAULT_PARAMS_URL.rsplit("/", 1)[-1]
+    temp_cache_dir = _temp_cache_dir()
     for cache_dir in _cache_dirs():
         path = cache_dir / file_name
+        try:
+            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if cache_dir == temp_cache_dir and not _is_private_dir(cache_dir):
+                continue
+        except OSError:
+            continue
         if _is_valid_default_params(path):
             return _read_params(path)
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
-            os.close(fd)
         except OSError:
             continue
         try:
-            if not _download_default_params(Path(tmp_name)):
+            with os.fdopen(fd, "wb") as f:
+                valid = _download_default_params(f)
+            if not valid:
                 return _read_params(Path(tmp_name))
-            try:
-                os.replace(tmp_name, path)
-            except OSError as e:
-                raise _CacheWriteError(str(e)) from e
+            os.replace(tmp_name, path)
             return _read_params(path)
-        except _CacheWriteError:
+        except requests.RequestException:
+            raise
+        except OSError:
             continue
         finally:
             with contextlib.suppress(OSError):
                 os.remove(tmp_name)
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
-        _download_default_params(tmp_path)
+        with open(tmp_path, "wb") as f:
+            _download_default_params(f)
         return _read_params(tmp_path)
 
 
