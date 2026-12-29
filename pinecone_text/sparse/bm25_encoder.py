@@ -1,20 +1,134 @@
+import contextlib
+import hashlib
 import json
 import mmh3
 import numpy as np
+import os
 import tempfile
+import warnings
 import requests
 from pathlib import Path
 from tqdm.auto import tqdm
-from typing import List, Optional, Dict, Union, Tuple
+from typing import Any, List, Optional, Dict, Union, Tuple
 from collections import Counter
 
 from pinecone_text.sparse import SparseVector
 from pinecone_text.sparse.base_sparse_encoder import BaseSparseEncoder
 from pinecone_text.sparse.bm25_tokenizer import BM25Tokenizer
 
+_DEFAULT_PARAMS_URL = "https://storage.googleapis.com/pinecone-datasets-dev/bm25_params/msmarco_bm25_params_v4_0_0.json"
+_DEFAULT_PARAMS_SHA256 = (
+    "52ced7057fe30a4636601968781518a274e80bf3737010762ff5d1d9d5d95ec4"
+)
+_DEFAULT_PARAMS_SIZE = 65_406_227
+_CACHE_DIR_ENV_VAR = "PINECONE_TEXT_CACHE_DIR"
+
+
+class _CacheWriteError(OSError):
+    """Raised when the downloaded params can't be written to disk"""
+
+
+def _cache_dirs() -> List[Path]:
+    """Candidate cache directories, in order of preference"""
+    dirs = []
+    if os.environ.get(_CACHE_DIR_ENV_VAR):
+        dirs.append(Path(os.environ[_CACHE_DIR_ENV_VAR]))
+    elif os.environ.get("XDG_CACHE_HOME"):
+        dirs.append(Path(os.environ["XDG_CACHE_HOME"], "pinecone_text"))
+    else:
+        with contextlib.suppress(RuntimeError, KeyError):
+            dirs.append(Path.home() / ".cache" / "pinecone_text")
+    # Read-only environments such as AWS Lambda only allow writes to the temp dir
+    dirs.append(Path(tempfile.gettempdir(), "pinecone_text"))
+    return dirs
+
+
+def _file_sha256(path: Path) -> str:
+    sha256 = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            sha256.update(block)
+    return sha256.hexdigest()
+
+
+def _is_valid_default_params(path: Path) -> bool:
+    try:
+        return (
+            path.stat().st_size == _DEFAULT_PARAMS_SIZE
+            and _file_sha256(path) == _DEFAULT_PARAMS_SHA256
+        )
+    except OSError:
+        return False
+
+
+def _download_default_params(dest: Path) -> bool:
+    """Download the default params to `dest`; returns whether the checksum matched"""
+    sha256 = hashlib.sha256()
+    response = requests.get(_DEFAULT_PARAMS_URL, stream=True)
+    response.raise_for_status()
+    try:
+        f = open(dest, "wb")
+    except OSError as e:
+        raise _CacheWriteError(str(e)) from e
+    with f:
+        # iter_content yields the decoded body, so the hash covers the JSON itself
+        for chunk in response.iter_content(chunk_size=8192):
+            sha256.update(chunk)
+            try:
+                f.write(chunk)
+            except OSError as e:
+                raise _CacheWriteError(str(e)) from e
+    if sha256.hexdigest() == _DEFAULT_PARAMS_SHA256:
+        return True
+    warnings.warn(
+        "The downloaded default BM25 params do not match the expected checksum "
+        f"(expected sha256 {_DEFAULT_PARAMS_SHA256}, got {sha256.hexdigest()}); "
+        f"using them without caching. Source: {_DEFAULT_PARAMS_URL}"
+    )
+    return False
+
+
+def _load_default_params() -> Dict[str, Any]:
+    """Return the default params, using and populating the on-disk cache when possible.
+
+    A download that fails the checksum is used but never cached.
+    """
+    file_name = _DEFAULT_PARAMS_URL.rsplit("/", 1)[-1]
+    for cache_dir in _cache_dirs():
+        path = cache_dir / file_name
+        if _is_valid_default_params(path):
+            return _read_params(path)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=cache_dir, suffix=".tmp")
+            os.close(fd)
+        except OSError:
+            continue
+        try:
+            if not _download_default_params(Path(tmp_name)):
+                return _read_params(Path(tmp_name))
+            try:
+                os.replace(tmp_name, path)
+            except OSError as e:
+                raise _CacheWriteError(str(e)) from e
+            return _read_params(path)
+        except _CacheWriteError:
+            continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_name)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
+        _download_default_params(tmp_path)
+        return _read_params(tmp_path)
+
+
+def _read_params(path: Path) -> Dict[str, Any]:
+    with open(path, "r") as f:
+        return json.load(f)  # type: ignore
+
 
 class BM25Encoder(BaseSparseEncoder):
-
     """OKAPI BM25 implementation for single fit to a corpus (no continuous corpus updates supported)"""
 
     def __init__(
@@ -253,18 +367,15 @@ class BM25Encoder(BaseSparseEncoder):
 
     @staticmethod
     def default() -> "BM25Encoder":
-        """Create a BM25 model from pre-made params for the MS MARCO passages corpus"""
-        bm25 = BM25Encoder()
-        url = "https://storage.googleapis.com/pinecone-datasets-dev/bm25_params/msmarco_bm25_params_v4_0_0.json"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir, "msmarco_bm25_params.json")
-            response = requests.get(url, stream=True)
-            response.raise_for_status()
-            with open(tmp_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-            bm25.load(str(tmp_path))
-        return bm25
+        """
+        Create a BM25 model from pre-made params for the MS MARCO passages corpus
+
+        The params file is cached on disk so it is downloaded only once. The cache
+        directory is `$PINECONE_TEXT_CACHE_DIR`, else `$XDG_CACHE_HOME/pinecone_text`,
+        else `~/.cache/pinecone_text`. If none is writable, the file is downloaded
+        to a temporary directory and discarded after loading.
+        """
+        return BM25Encoder().set_params(**_load_default_params())
 
     @staticmethod
     def _hash_text(token: str) -> int:
